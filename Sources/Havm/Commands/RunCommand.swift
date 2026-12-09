@@ -61,6 +61,14 @@ struct RunCommand: AsyncParsableCommand {
         // setting) would otherwise be classified as a UI element, which is the
         // case loginwindow does not wait for.
         app.setActivationPolicy(.regular)
+        // `ui.presentation: menubar` trades the Dock icon for a menu bar item.
+        // Read here, ahead of the full config load in `runService`, so the
+        // Dock icon never appears at all; a config that fails to parse is
+        // reported there, and until then the default (Dock) stands. The
+        // console owns the terminal and is a debugging run — it keeps the Dock.
+        if !console, (try? loadConfig(path: config))?.effectiveUIPresentation == .menuBar {
+            delegate.enterMenuBarMode()
+        }
         // No menu bar on purpose. The only item worth having would be Quit, and
         // under `brew services` (`keep_alive true`) quitting the process just
         // has launchd start it again — an affordance that visibly does nothing.

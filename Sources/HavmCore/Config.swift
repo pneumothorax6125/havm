@@ -15,6 +15,7 @@ public struct HavmConfig: Decodable, Sendable {
     public var shutdown: ShutdownOverrides?
     public var logging: LoggingOverrides?
     public var metrics: MetricsConfig?
+    public var ui: UIOverrides?
     /// Path to the effective config file (where havm looks), for file
     /// watching / hot-reload. `loadConfig` always sets this — even when the
     /// file doesn't exist yet (defaults are used in that case).
@@ -22,7 +23,25 @@ public struct HavmConfig: Decodable, Sendable {
     public var configPath: String?
 
     private enum CodingKeys: String, CodingKey {
-        case vm, network, haos, usb, ssh, ha, shutdown, logging, metrics
+        case vm, network, haos, usb, ssh, ha, shutdown, logging, metrics, ui
+    }
+
+    public struct UIOverrides: Decodable, Sendable {
+        public var presentation: Presentation?
+
+        /// Where havm shows itself while it runs.
+        public enum Presentation: String, Decodable, Sendable {
+            /// A Dock icon (default). The only kind of app loginwindow waits
+            /// for, so a logout or restart halts the guest cleanly.
+            case dock
+            /// A menu bar item and no Dock icon. macOS does not wait for such
+            /// an app at logout — see `docs/configuration.md`.
+            case menuBar = "menubar"
+        }
+
+        public init(presentation: Presentation? = nil) {
+            self.presentation = presentation
+        }
     }
 
     public struct VMOverrides: Decodable, Sendable {
@@ -375,6 +394,11 @@ public struct HavmConfig: Decodable, Sendable {
         return NSString(string: file).expandingTildeInPath
     }
 
+    /// Dock icon (default) or menu bar item.
+    public var effectiveUIPresentation: UIOverrides.Presentation {
+        ui?.presentation ?? .dock
+    }
+
     /// Effective log level: defaults to `.info`.
     public var effectiveLogLevel: Logger.Level {
         logging?.level?.loggerLevel ?? .info
@@ -512,8 +536,10 @@ public struct HavmConfig: Decodable, Sendable {
         shutdown: ShutdownOverrides? = nil,
         logging: LoggingOverrides? = nil,
         metrics: MetricsConfig? = nil,
+        ui: UIOverrides? = nil,
         configPath: String? = nil
     ) {
+        self.ui = ui
         self.vm = vm
         self.network = network
         self.haos = haos

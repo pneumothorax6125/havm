@@ -87,6 +87,29 @@ Size of the persistent disk image. Can be **increased** from the default
 of 32 GiB, but **cannot be shrunk**. The underlying file is APFS sparse,
 so only actually-used blocks consume physical disk space.
 
+## UI
+
+### `presentation`
+- `dock` (default) — havm shows a Dock icon while it runs. This is not
+  decoration: macOS only waits at logout or restart for apps that have one, and
+  that wait is what lets havm halt Home Assistant cleanly.
+- `menubar` — no Dock icon; a menu bar item instead. Its glyph is the status
+  (outlined house while booting, filled once Home Assistant answers, a warning
+  triangle when it stops answering) and its menu is the Dock menu.
+
+```yaml
+ui:
+  presentation: menubar
+```
+
+The cost of `menubar`: at logout, restart or shutdown macOS does not ask a
+menu-bar-only app to quit, it ends it within a fraction of a second, and the
+guest can be cut off mid-write. havm starts the guest's shutdown the moment
+the system announces the session is ending and turns itself back into a
+regular app to be waited for, but whether macOS honours that is not verified.
+Before logging out or restarting on purpose, stop havm first
+(`brew services stop havm`, or SIGTERM). Takes effect on the next start.
+
 ## Network
 
 ### `type`
