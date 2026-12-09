@@ -48,8 +48,8 @@ final class HavmApplicationDelegate: NSObject, NSApplicationDelegate, @unchecked
                 let symbol: String
                 switch status {
                 case .booting: symbol = "house"
-                case .ready: symbol = "house.fill"
-                case .unreachable: symbol = "exclamationmark.triangle"
+                case .ready: symbol = "bolt.house.fill"
+                case .unreachable: symbol = "house.badge.exclamationmark.fill"
                 }
                 let summary = Self.summary(for: status)
                 let image = NSImage(systemSymbolName: symbol, accessibilityDescription: summary)
@@ -142,9 +142,11 @@ final class HavmApplicationDelegate: NSObject, NSApplicationDelegate, @unchecked
         // The menu bar item is opened to answer "is it running?", so it spells
         // the answer out. The Dock menu stays the short one it was.
         if statusItem != nil {
+            Self.makeReadable(summary)
             for line in Self.statusLines(guest: status, vm: runtime.vmSummary, now: Date()) {
                 let item = NSMenuItem(title: line, action: nil, keyEquivalent: "")
                 item.isEnabled = false
+                Self.makeReadable(item)
                 menu.addItem(item)
             }
         }
@@ -171,6 +173,21 @@ final class HavmApplicationDelegate: NSObject, NSApplicationDelegate, @unchecked
         case .unreachable:
             return "Home Assistant is not responding"
         }
+    }
+
+    /// Draw an informational line at full contrast. It stays disabled — it is
+    /// not something to click, and must not highlight — but a disabled item's
+    /// plain title is dimmed, which makes the one thing the menu is opened to
+    /// read the hardest thing in it to read. An attributed title with an
+    /// explicit colour is drawn as given.
+    private static func makeReadable(_ item: NSMenuItem) {
+        item.attributedTitle = NSAttributedString(
+            string: item.title,
+            attributes: [
+                .foregroundColor: NSColor.labelColor,
+                .font: NSFont.menuFont(ofSize: 0),
+            ]
+        )
     }
 
     /// The detail lines under the summary in the menu bar item's menu.
