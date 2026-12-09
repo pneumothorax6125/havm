@@ -196,6 +196,7 @@ public final class ServiceRuntime: NSObject, @unchecked Sendable {
                     self.logger.error("Failed to start VM: \(error)")
                     self.cleanupAndExit(1)
                 }
+                self.vmStartedAt = Date()
 
                 if self.consoleMode {
                     self.terminal.enable()
@@ -598,6 +599,38 @@ public final class ServiceRuntime: NSObject, @unchecked Sendable {
         guestStatusChanged?(status)
     }
 
+    /// When the VM that is running now was started. An in-process restart
+    /// (SIGHUP) resets it, since that is a new VM.
+    public private(set) var vmStartedAt: Date?
+
+    /// What the status menu shows about the VM itself, as opposed to the guest
+    /// answering or not (``guestStatus``).
+    public struct VMSummary: Sendable, Equatable {
+        /// `running`, `starting`, `stopped`, … as havm logs it.
+        public let state: String
+        public let startedAt: Date?
+        public let cpuCount: Int
+        public let memory: String
+        /// `bridge`, `bridge via socket_vmnet` or `nat` — the mode actually
+        /// attached, after any bridge→NAT fallback.
+        public let network: String
+    }
+
+    public var vmSummary: VMSummary {
+        let network: String
+        switch vmController.actualNetworkType {
+        case .nat: network = "nat"
+        case .bridge: network = config.effectiveSocketVmnetPath == nil ? "bridge" : "bridge via socket_vmnet"
+        }
+        return VMSummary(
+            state: vmController.state.description,
+            startedAt: vmStartedAt,
+            cpuCount: config.effectiveCPUCount,
+            memory: MemorySize(bytes: config.effectiveMemorySize).description,
+            network: network
+        )
+    }
+
     /// Whether Home Assistant can be asked to restart itself. It takes an API
     /// token, so this is only offered when one is configured — the Dock menu
     /// leaves the item out entirely rather than showing it permanently greyed.
@@ -837,6 +870,7 @@ public final class ServiceRuntime: NSObject, @unchecked Sendable {
             }
 
             self.vmController = newController
+            self.vmStartedAt = Date()
 
             // USB accessories are hot-attached — the new controller's XHCI
             // configuration will pick up any devices the listener re-discovers

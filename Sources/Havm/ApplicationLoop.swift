@@ -139,6 +139,15 @@ final class HavmApplicationDelegate: NSObject, NSApplicationDelegate, @unchecked
         let summary = NSMenuItem(title: Self.summary(for: status), action: nil, keyEquivalent: "")
         summary.isEnabled = false
         menu.addItem(summary)
+        // The menu bar item is opened to answer "is it running?", so it spells
+        // the answer out. The Dock menu stays the short one it was.
+        if statusItem != nil {
+            for line in Self.statusLines(guest: status, vm: runtime.vmSummary, now: Date()) {
+                let item = NSMenuItem(title: line, action: nil, keyEquivalent: "")
+                item.isEnabled = false
+                menu.addItem(item)
+            }
+        }
         menu.addItem(.separator())
 
         menu.addItem(action("Open Home Assistant", #selector(openHomeAssistant), enabled: status.isReady))
@@ -162,6 +171,32 @@ final class HavmApplicationDelegate: NSObject, NSApplicationDelegate, @unchecked
         case .unreachable:
             return "Home Assistant is not responding"
         }
+    }
+
+    /// The detail lines under the summary in the menu bar item's menu.
+    static func statusLines(guest: GuestStatus, vm: ServiceRuntime.VMSummary, now: Date) -> [String] {
+        let homeAssistant: String
+        switch guest {
+        case .booting: homeAssistant = "Starting"
+        case .ready: homeAssistant = "Running"
+        case .unreachable: homeAssistant = "Not responding"
+        }
+        var machine = "Virtual machine: \(vm.state.prefix(1).uppercased() + vm.state.dropFirst())"
+        if vm.state == "running", let startedAt = vm.startedAt {
+            let formatter = DateComponentsFormatter()
+            formatter.unitsStyle = .abbreviated
+            formatter.allowedUnits = [.day, .hour, .minute]
+            formatter.maximumUnitCount = 2
+            let seconds = max(60, now.timeIntervalSince(startedAt))
+            if let uptime = formatter.string(from: seconds) {
+                machine += " for \(uptime)"
+            }
+        }
+        return [
+            "Home Assistant: \(homeAssistant)",
+            machine,
+            "\(vm.cpuCount) CPUs · \(vm.memory) · \(vm.network)",
+        ]
     }
 
     private func action(_ title: String, _ selector: Selector, enabled: Bool) -> NSMenuItem {
