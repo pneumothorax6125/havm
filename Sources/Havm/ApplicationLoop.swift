@@ -52,7 +52,11 @@ final class HavmApplicationDelegate: NSObject, NSApplicationDelegate, @unchecked
                 case .unreachable: symbol = "house.badge.exclamationmark.fill"
                 }
                 let summary = Self.summary(for: status)
-                let image = NSImage(systemSymbolName: symbol, accessibilityDescription: summary)
+                // A symbol image defaults to body-text size, which sits visibly
+                // smaller than its neighbours in the menu bar; 17 pt matches
+                // the system's own status items.
+                let image = NSImage(systemSymbolName: symbol, accessibilityDescription: summary)?
+                    .withSymbolConfiguration(NSImage.SymbolConfiguration(pointSize: 17, weight: .regular))
                 image?.isTemplate = true
                 button.image = image
                 button.toolTip = summary
