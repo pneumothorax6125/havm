@@ -34,6 +34,7 @@ network:
   interface: "en0"        # override auto-detected bridge interface
   mac: "02:00:00:00:00:01"  # fixed MAC address (optional, random by default)
   hostname: "homeassistant.local"  # mDNS hostname or static IP
+  socket_vmnet_path: "/var/run/socket_vmnet.bridged.en0"  # bridge via a socket_vmnet daemon (optional)
 
 haos:
   release_channel: "pre-release"  # stable (default) or pre-release
@@ -100,6 +101,36 @@ so only actually-used blocks consume physical disk space.
 When using bridge networking, specifies the physical interface to bridge
 (e.g., `"en0"` for Wi-Fi, `"en5"` for Ethernet). If omitted, havm
 auto-detects the primary interface.
+
+### `socket_vmnet_path`
+Bridge through a [socket_vmnet](https://github.com/lima-vm/socket_vmnet)
+daemon instead of the Virtualization framework's own bridge. This is how a
+self-compiled build (no `com.apple.vm.networking` entitlement) puts the guest
+on the LAN: macOS lets a root process create a bridged vmnet interface without
+the entitlement, socket_vmnet is that root process, and havm exchanges Ethernet
+frames with it over the Unix socket named here.
+
+```yaml
+network:
+  type: bridge
+  socket_vmnet_path: "/var/run/socket_vmnet.bridged.en0"
+```
+
+Run the daemon in bridged mode on the interface you want, as root:
+
+```bash
+sudo /opt/socket_vmnet/bin/socket_vmnet \
+  --vmnet-mode=bridged --vmnet-interface=en0 \
+  /var/run/socket_vmnet.bridged.en0
+```
+
+`interface` is ignored when this is set — the daemon chose the interface.
+havm must be able to connect to the socket (see socket_vmnet's
+`--socket-group`). The daemon has to be running before `havm run` starts; if
+it exits while the VM runs, the guest loses its network until havm restarts.
+Install socket_vmnet somewhere only root can write (its documentation
+recommends `/opt/socket_vmnet`): a root daemon launched from a user-writable
+Homebrew prefix is a privilege-escalation path.
 
 ### `mac`
 A fixed MAC address for the VM's network interface. If not set, a random

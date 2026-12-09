@@ -14,6 +14,10 @@ public final class VMController: NSObject, @unchecked Sendable {
 
     private var vm: VZVirtualMachine?
 
+    /// Frame relay to a socket_vmnet daemon, when `network.socket_vmnet_path`
+    /// is set. Rebuilt with each configuration; stopped when the VM stops.
+    private var socketVmnetRelay: SocketVmnetRelay?
+
     public var onStateChange: ((VZVirtualMachine.State) -> Void)?
     public private(set) var state: VZVirtualMachine.State = .stopped
     /// Stable MAC address persisted across reboots.
@@ -125,6 +129,16 @@ public final class VMController: NSObject, @unchecked Sendable {
             net.attachment = VZNATNetworkDeviceAttachment()
             self.actualNetworkType = .nat
             logger.info("Network: NAT (MAC \(self.guestMAC ?? "?"))")
+        case .bridge where config.effectiveSocketVmnetPath != nil:
+            // Bridge through a root socket_vmnet daemon: the route to the LAN
+            // for a build without the com.apple.vm.networking entitlement.
+            let path = config.effectiveSocketVmnetPath!
+            socketVmnetRelay?.stop()
+            let relay = try SocketVmnetRelay.connect(path: path)
+            socketVmnetRelay = relay
+            net.attachment = VZFileHandleNetworkDeviceAttachment(fileHandle: relay.guestFileHandle)
+            self.actualNetworkType = .bridge
+            logger.info("Network: Bridge via socket_vmnet (\(path), MAC \(self.guestMAC ?? "?"))")
         case .bridge:
             let bridgeInterface: VZBridgedNetworkInterface
             if let ifaceName = config.network?.interface {
@@ -286,6 +300,7 @@ public final class VMController: NSObject, @unchecked Sendable {
                 }
             }
             self.vm = virtualMachine
+            socketVmnetRelay?.start()
 
             logger.info("Starting VM...")
             virtualMachine.start { result in
@@ -463,6 +478,12 @@ public final class VMController: NSObject, @unchecked Sendable {
         Gauge(label: "havm_vm_state", dimensions: [("state", oldLabel)]).record(0)
         Gauge(label: "havm_vm_state", dimensions: [("state", newLabel)]).record(1)
         state = newState
+        if newState == .stopped {
+            // The guest is gone, so nothing is left to relay for; a restart
+            // builds a fresh relay with its configuration.
+            socketVmnetRelay?.stop()
+            socketVmnetRelay = nil
+        }
         onStateChange?(newState)
     }
 

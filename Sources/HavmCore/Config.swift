@@ -57,12 +57,31 @@ public struct HavmConfig: Decodable, Sendable {
         /// In bridge mode, defaults to `homeassistant.local` (mDNS).
         /// Set this if you run multiple HA instances or use a static IP.
         public var hostname: String?
+        /// Path to a [socket_vmnet](https://github.com/lima-vm/socket_vmnet)
+        /// daemon's Unix socket. When set in bridge mode, the guest's network
+        /// goes through that daemon instead of `VZBridgedNetworkDeviceAttachment`,
+        /// which lets a build without the `com.apple.vm.networking`
+        /// entitlement reach the LAN. `interface` is then the daemon's
+        /// business, not havm's.
+        public var socketVmnetPath: String?
 
-        public init(type: NetworkType? = nil, interface: String? = nil, mac: String? = nil, hostname: String? = nil) {
+        private enum CodingKeys: String, CodingKey {
+            case type, interface, mac, hostname
+            case socketVmnetPath = "socket_vmnet_path"
+        }
+
+        public init(
+            type: NetworkType? = nil,
+            interface: String? = nil,
+            mac: String? = nil,
+            hostname: String? = nil,
+            socketVmnetPath: String? = nil
+        ) {
             self.type = type
             self.interface = interface
             self.mac = mac
             self.hostname = hostname
+            self.socketVmnetPath = socketVmnetPath
         }
     }
 
@@ -515,6 +534,14 @@ public struct HavmConfig: Decodable, Sendable {
     /// SSH authorized keys path, if configured.
     public var effectiveSSHKeyPath: String? {
         ssh?.authorizedKeys
+    }
+
+    /// Expanded path to a socket_vmnet daemon socket (`network.socket_vmnet_path`),
+    /// or nil when unset or blank.
+    public var effectiveSocketVmnetPath: String? {
+        guard let raw = network?.socketVmnetPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !raw.isEmpty else { return nil }
+        return NSString(string: raw).expandingTildeInPath
     }
 
     /// Hostname or IP for reaching the guest for a given active network type.

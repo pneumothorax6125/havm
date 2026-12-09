@@ -214,6 +214,7 @@ network:
   interface: "en0"        # override auto-detected bridge interface
   mac: "02:00:00:00:00:01"  # fixed MAC address (optional, random by default)
   hostname: "homeassistant.local"  # mDNS hostname or static IP
+  socket_vmnet_path: "/var/run/socket_vmnet.bridged.en0"  # bridge via a socket_vmnet daemon (optional)
 
 haos:
   release_channel: "pre-release"  # stable (default) or pre-release
