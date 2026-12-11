@@ -273,6 +273,25 @@ final class HAClient: Sendable {
         return .failed
     }
 
+    /// The name the home was given in Home Assistant (Settings → System →
+    /// General), or `nil` when it cannot be read.
+    func locationName(baseURL: String, token: String, timeout: TimeInterval = 5) async -> String? {
+        guard let url = URL(string: "\(baseURL)/api/config") else { return nil }
+        var request = URLRequest(url: url)
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.timeoutInterval = timeout
+        guard let (data, response) = try? await session.data(for: request),
+              (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
+        return Self.locationName(inConfig: data)
+    }
+
+    static func locationName(inConfig data: Data) -> String? {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let name = (object["location_name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !name.isEmpty else { return nil }
+        return name
+    }
+
     func restartHomeAssistant(baseURL: String, token: String, timeout: TimeInterval = 10) async -> RestartResult {
         guard let url = URL(string: "\(baseURL)/api/services/homeassistant/restart") else {
             return .failed("Invalid URL: \(baseURL)")

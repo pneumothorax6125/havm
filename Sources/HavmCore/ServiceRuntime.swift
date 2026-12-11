@@ -597,6 +597,7 @@ public final class ServiceRuntime: NSObject, @unchecked Sendable {
         guestStatus = status
         guestMetrics.record(status)
         guestStatusChanged?(status)
+        if case .ready = status { refreshHomeName() }
     }
 
     /// When the VM that is running now was started. An in-process restart
@@ -629,6 +630,28 @@ public final class ServiceRuntime: NSObject, @unchecked Sendable {
             memory: MemorySize(bytes: config.effectiveMemorySize).description,
             network: network
         )
+    }
+
+    /// The home's name as set in Home Assistant, once it has been read. Needs
+    /// an API token; without one it stays `nil`.
+    public private(set) var homeName: String?
+
+    /// Called when `homeName` changes, always on the main thread.
+    public var homeNameChanged: ((String?) -> Void)?
+
+    /// Read the home's name again. Cheap enough to call whenever it is about
+    /// to be shown; a failed read keeps the last known name.
+    public func refreshHomeName() {
+        guard let base = resolvedHAURL, let token = config.effectiveHAAPIToken else { return }
+        let client = haClient
+        Task {
+            guard let name = await client.locationName(baseURL: base, token: token) else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.homeName != name else { return }
+                self.homeName = name
+                self.homeNameChanged?(name)
+            }
+        }
     }
 
     /// Whether Home Assistant can be asked to restart itself. It takes an API
