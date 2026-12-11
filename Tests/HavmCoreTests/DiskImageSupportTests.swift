@@ -4,6 +4,20 @@ import Testing
 
 @Suite struct DiskImageSupportTests {
 
+    /// The framework's default (`automatic`) lets a Linux guest read stale
+    /// blocks from a raw image: executables turn up with a corrupt page and
+    /// die of SIGILL until the next boot. The guest's disk is always cached.
+    @Test func guestDiskIsAttachedCachedAndFullySynced() throws {
+        try withTempRoot { root in
+            let image = root.appendingPathComponent("disk.img")
+            try makeRawImage(at: image, size: 1 << 20)
+            let attachment = try DiskImageSupport.writableAttachment(for: image)
+            #expect(attachment.cachingMode == .cached)
+            #expect(attachment.synchronizationMode == .full)
+            #expect(!attachment.isReadOnly)
+        }
+    }
+
     // MARK: - Fixtures
 
     /// Run `body` with a unique temporary directory, removed afterwards.

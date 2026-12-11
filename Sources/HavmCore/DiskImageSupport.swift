@@ -1,6 +1,7 @@
 import Foundation
 import Logging
 import Synchronization
+import Virtualization
 @_weakLinked import DiskImageKit
 
 // ASIF (Apple Sparse Image Format) is a *container*, not a raw disk: byte
@@ -106,6 +107,21 @@ public enum DiskImageError: Error, CustomStringConvertible, Sendable {
 /// Reads, resizes and exposes ASIF containers, falling back to `diskutil`
 /// where DiskImageKit is unavailable.
 public enum DiskImageSupport {
+    /// The guest's read-write disk, attached by URL.
+    ///
+    /// Never with the framework's default caching (`automatic`): on Apple
+    /// silicon it lets a Linux guest read blocks that do not match what it
+    /// wrote, a long-known virtio-blk hazard (UTM #4840). On 2026-12-10/11 a
+    /// HAOS guest attached that way had `containerd` die of SIGILL at one
+    /// fixed address every five seconds until the kernel stalled, three times
+    /// in a day; the image on disk was fine after each reboot. Host-cached
+    /// with full synchronisation is the mode UTM settled on for virtio.
+    public static func writableAttachment(for url: URL) throws -> VZDiskImageStorageDeviceAttachment {
+        try VZDiskImageStorageDeviceAttachment(
+            url: url, readOnly: false, cachingMode: .cached, synchronizationMode: .full
+        )
+    }
+
     /// Every ASIF container begins with this magic.
     private static let asifMagic: [UInt8] = [0x73, 0x68, 0x64, 0x77]  // "shdw"
 
