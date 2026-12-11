@@ -124,7 +124,23 @@ sudo /opt/socket_vmnet/bin/socket_vmnet \
   /var/run/socket_vmnet.bridged.en0
 ```
 
-`interface` is ignored when this is set — the daemon chose the interface.
+The daemon chose the interface, so `interface` does not select it here. Set
+it anyway, to the same interface, when that interface is Wi-Fi:
+
+```yaml
+network:
+  type: bridge
+  interface: "en0"
+  socket_vmnet_path: "/var/run/socket_vmnet.bridged.en0"
+```
+
+Bridged onto Wi-Fi, the Mac's own ARP requests for the guest go unanswered. The
+Mac reaches the guest only while it holds an ARP entry learned from traffic
+the guest sent to it, and after a few idle minutes the guest is "Host is down"
+from the Mac it runs on — while the rest of the LAN still reaches it. With
+`interface` set, havm sends an ARP request for that interface's address on the
+guest's behalf every 15 seconds, which keeps the Mac's entry alive.
+
 havm must be able to connect to the socket (see socket_vmnet's
 `--socket-group`). The daemon has to be running before `havm run` starts; if
 it exits while the VM runs, the guest loses its network until havm restarts.

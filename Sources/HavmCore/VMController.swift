@@ -134,7 +134,13 @@ public final class VMController: NSObject, @unchecked Sendable {
             // for a build without the com.apple.vm.networking entitlement.
             let path = config.effectiveSocketVmnetPath!
             socketVmnetRelay?.stop()
-            let relay = try SocketVmnetRelay.connect(path: path)
+            // On Wi-Fi the host loses its own path to the guest after a few
+            // idle minutes unless the guest keeps announcing itself; the
+            // relay does that on its behalf (see `ARPFrame`).
+            let relay = try SocketVmnetRelay.connect(
+                path: path,
+                hostKeepalive: config.network?.interface.map { .interface($0) }
+            )
             socketVmnetRelay = relay
             net.attachment = VZFileHandleNetworkDeviceAttachment(fileHandle: relay.guestFileHandle)
             self.actualNetworkType = .bridge

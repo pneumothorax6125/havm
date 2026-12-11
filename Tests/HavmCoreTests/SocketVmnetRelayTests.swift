@@ -189,4 +189,110 @@ import Testing
         #expect(try loadConfig(path: path.path).effectiveSocketVmnetPath == nil)
         #expect(HavmConfig().effectiveSocketVmnetPath == nil)
     }
+
+    // MARK: - Host keepalive
+
+    // A locally administered MAC and RFC 5737 documentation addresses.
+    private let guestMAC: [UInt8] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01]
+    private let guestIP: [UInt8] = [192, 0, 2, 10]
+    private let hostIP: [UInt8] = [192, 0, 2, 1]
+
+    /// The ARP announcement a Linux guest sends once DHCP gives it an address.
+    private func guestAnnouncement() -> [UInt8] {
+        ARPFrame.request(from: .init(mac: guestMAC, ip: guestIP), for: guestIP)
+    }
+
+    private func readFrame(_ fd: Int32) -> [UInt8]? {
+        guard let prefix = readExactly(fd, 4) else { return nil }
+        let length = prefix.reduce(0) { $0 << 8 | Int($1) }
+        return readExactly(fd, length)
+    }
+
+    @Test("Once the guest has shown its address, the relay keeps asking the host for its own on the guest's behalf")
+    func keepaliveAnnouncesGuestToHost() throws {
+        let pair = try streamPair()
+        defer { close(pair.daemon) }
+        let host = hostIP
+        let relay = try SocketVmnetRelay(
+            streamFD: pair.relay,
+            hostKeepalive: .init(interval: 0.1) { host }
+        )
+        relay.start()
+        defer { relay.stop() }
+        setReadTimeout(pair.daemon)
+
+        let announcement = guestAnnouncement()
+        let guest = relay.guestFileHandle.fileDescriptor
+        _ = announcement.withUnsafeBytes { write(guest, $0.baseAddress, announcement.count) }
+        #expect(readFrame(pair.daemon) == announcement)
+
+        // The guest is silent from here on; the next two frames can only be
+        // the relay's own.
+        let expected = ARPFrame.request(from: .init(mac: guestMAC, ip: guestIP), for: hostIP)
+        #expect(readFrame(pair.daemon) == expected)
+        #expect(readFrame(pair.daemon) == expected)
+    }
+
+    @Test("No keepalive before the guest has an address, nor without a host address, nor when not asked for")
+    func keepaliveStaysQuietWithoutAddresses() throws {
+        func framesWithin(_ keepalive: SocketVmnetRelay.HostKeepalive?, guestSpeaks: Bool) throws -> Int {
+            let pair = try streamPair()
+            defer { close(pair.daemon) }
+            let relay = try SocketVmnetRelay(streamFD: pair.relay, hostKeepalive: keepalive)
+            relay.start()
+            defer { relay.stop() }
+            var count = 0
+            if guestSpeaks {
+                let announcement = guestAnnouncement()
+                let guest = relay.guestFileHandle.fileDescriptor
+                _ = announcement.withUnsafeBytes { write(guest, $0.baseAddress, announcement.count) }
+                setReadTimeout(pair.daemon)
+                #expect(readFrame(pair.daemon) == announcement)
+            }
+            var tv = timeval(tv_sec: 0, tv_usec: 400_000)
+            setsockopt(pair.daemon, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            while readFrame(pair.daemon) != nil { count += 1 }
+            return count
+        }
+        let host = hostIP
+        #expect(try framesWithin(.init(interval: 0.1) { host }, guestSpeaks: false) == 0)
+        #expect(try framesWithin(.init(interval: 0.1) { nil }, guestSpeaks: true) == 0)
+        #expect(try framesWithin(nil, guestSpeaks: true) == 0)
+    }
+
+    @Test("The guest's address is read from ARP and IPv4 frames; probes and other traffic name nobody")
+    func stationLearning() {
+        func station(_ frame: [UInt8]) -> ARPFrame.Station? {
+            frame.withUnsafeBytes { ARPFrame.station(sending: $0) }
+        }
+        let guest = ARPFrame.Station(mac: guestMAC, ip: guestIP)
+        #expect(station(guestAnnouncement()) == guest)
+
+        // An ARP probe (address conflict detection) carries sender 0.0.0.0.
+        #expect(station(ARPFrame.request(from: .init(mac: guestMAC, ip: [0, 0, 0, 0]), for: guestIP)) == nil)
+
+        // Minimal IPv4 frame: Ethernet header, then source address at offset 26.
+        var ipv4 = [UInt8](repeating: 0, count: 60)
+        ipv4.replaceSubrange(6..<12, with: guestMAC)
+        ipv4[12] = 0x08; ipv4[13] = 0x00
+        ipv4.replaceSubrange(26..<30, with: guestIP)
+        #expect(station(ipv4) == guest)
+
+        var ipv6 = ipv4
+        ipv6[12] = 0x86; ipv6[13] = 0xdd
+        #expect(station(ipv6) == nil)
+        #expect(station([UInt8](repeating: 0, count: 10)) == nil)
+    }
+
+    @Test("The keepalive frame is a well-formed broadcast ARP request")
+    func keepaliveFrameLayout() {
+        let frame = ARPFrame.request(from: .init(mac: guestMAC, ip: guestIP), for: hostIP)
+        #expect(frame.count == 60)
+        #expect(Array(frame[0..<6]) == [UInt8](repeating: 0xff, count: 6))
+        #expect(Array(frame[6..<12]) == guestMAC)
+        #expect(Array(frame[12..<22]) == [0x08, 0x06, 0x00, 0x01, 0x08, 0x00, 6, 4, 0x00, 0x01])
+        #expect(Array(frame[22..<28]) == guestMAC)
+        #expect(Array(frame[28..<32]) == guestIP)
+        #expect(Array(frame[38..<42]) == hostIP)
+    }
 }

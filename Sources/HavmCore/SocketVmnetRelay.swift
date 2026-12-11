@@ -27,6 +27,87 @@ public enum SocketVmnetError: Error, CustomStringConvertible {
     }
 }
 
+/// The ARP a ``SocketVmnetRelay`` reads and writes for its host keepalive.
+///
+/// Why it exists: when vmnet bridges onto Wi-Fi, the host's own ARP requests
+/// for the guest go unanswered. The host can reach the guest only while it
+/// still holds an ARP entry learned from traffic the guest sent *to the host*;
+/// once that entry ages out (a few idle minutes) the guest is "Host is down"
+/// from the Mac it runs on, while the rest of the LAN still reaches it. An ARP
+/// request from the guest for the host's address is exactly the traffic that
+/// refreshes the entry, so the relay sends one on the guest's behalf.
+enum ARPFrame {
+    /// A link-layer and IPv4 address pair seen on the wire.
+    struct Station: Equatable {
+        var mac: [UInt8]
+        var ip: [UInt8]
+    }
+
+    /// The station that sent `frame`, when the frame says so: the sender of an
+    /// Ethernet/IPv4 ARP packet, or the source of an IPv4 packet. Nil for
+    /// anything else and for the unspecified address (an ARP probe, a DHCP
+    /// discover), which names nobody yet.
+    static func station(sending frame: UnsafeRawBufferPointer) -> Station? {
+        guard frame.count >= 34 else { return nil }
+        let mac: [UInt8]
+        let ip: [UInt8]
+        switch (frame[12], frame[13]) {
+        case (0x08, 0x06):
+            // hardware Ethernet (1), protocol IPv4 (0x0800), sizes 6 and 4
+            guard frame.count >= 42,
+                  frame[14] == 0, frame[15] == 1, frame[16] == 0x08, frame[17] == 0,
+                  frame[18] == 6, frame[19] == 4 else { return nil }
+            mac = Array(frame[22..<28])
+            ip = Array(frame[28..<32])
+        case (0x08, 0x00):
+            mac = Array(frame[6..<12])
+            ip = Array(frame[26..<30])
+        default:
+            return nil
+        }
+        guard ip != [0, 0, 0, 0] else { return nil }
+        return Station(mac: mac, ip: ip)
+    }
+
+    /// A broadcast ARP request from `sender` asking who has `target`, padded
+    /// to the 60-byte Ethernet minimum.
+    static func request(from sender: Station, for target: [UInt8]) -> [UInt8] {
+        var frame: [UInt8] = []
+        frame.reserveCapacity(60)
+        frame += [0xff, 0xff, 0xff, 0xff, 0xff, 0xff]   // destination: broadcast
+        frame += sender.mac                             // source
+        frame += [0x08, 0x06]                           // EtherType: ARP
+        frame += [0x00, 0x01, 0x08, 0x00, 6, 4]         // Ethernet, IPv4, sizes
+        frame += [0x00, 0x01]                           // operation: request
+        frame += sender.mac + sender.ip
+        frame += [0, 0, 0, 0, 0, 0] + target
+        frame += [UInt8](repeating: 0, count: 60 - frame.count)
+        return frame
+    }
+}
+
+/// Addresses of the host's own network interfaces.
+public enum HostInterface {
+    /// The first IPv4 address assigned to `name` (e.g. `en0`), as four bytes.
+    public static func ipv4Address(of name: String) -> [UInt8]? {
+        var list: UnsafeMutablePointer<ifaddrs>?
+        guard getifaddrs(&list) == 0 else { return nil }
+        defer { freeifaddrs(list) }
+        var cursor = list
+        while let entry = cursor {
+            defer { cursor = entry.pointee.ifa_next }
+            guard String(cString: entry.pointee.ifa_name) == name,
+                  let address = entry.pointee.ifa_addr,
+                  address.pointee.sa_family == sa_family_t(AF_INET) else { continue }
+            let bytes = address.withMemoryRebound(to: sockaddr_in.self, capacity: 1) {
+                withUnsafeBytes(of: $0.pointee.sin_addr.s_addr) { Array($0) }
+            }
+            return bytes
+        }
+        return nil
+    }
+}
+
 /// Bridges a VM's network device to a [socket_vmnet](https://github.com/lima-vm/socket_vmnet)
 /// daemon, so a build without the `com.apple.vm.networking` entitlement can
 /// still put the guest on the LAN.
@@ -53,6 +134,28 @@ public final class SocketVmnetRelay: @unchecked Sendable {
     /// handle is deallocated.
     public let guestFileHandle: FileHandle
 
+    /// Keeps the host able to reach the guest when the bridged interface is
+    /// Wi-Fi. See ``SocketVmnetRelay/HostKeepalive``.
+    public struct HostKeepalive: Sendable {
+        /// How often to announce the guest to the host.
+        public var interval: TimeInterval
+        /// The host's current IPv4 address on the bridged interface, as four
+        /// bytes, or nil while it has none. Asked on every announcement, so a
+        /// host that changes address is followed.
+        public var hostIPv4: @Sendable () -> [UInt8]?
+
+        public init(interval: TimeInterval = 15, hostIPv4: @escaping @Sendable () -> [UInt8]?) {
+            self.interval = interval
+            self.hostIPv4 = hostIPv4
+        }
+
+        /// Announce to whatever address `interface` (e.g. `en0`) holds.
+        public static func interface(_ name: String) -> HostKeepalive {
+            HostKeepalive { HostInterface.ipv4Address(of: name) }
+        }
+    }
+
+    private let hostKeepalive: HostKeepalive?
     private let streamFD: Int32
     private let relayFD: Int32
     private let wakeRead: Int32
@@ -67,6 +170,7 @@ public final class SocketVmnetRelay: @unchecked Sendable {
     /// Connect to a socket_vmnet daemon listening at `path`.
     public static func connect(
         path: String,
+        hostKeepalive: HostKeepalive? = nil,
         logger: Logger = Logger(label: "havm.socket-vmnet")
     ) throws -> SocketVmnetRelay {
         let fd = socket(AF_UNIX, SOCK_STREAM, 0)
@@ -91,7 +195,7 @@ public final class SocketVmnetRelay: @unchecked Sendable {
             throw SocketVmnetError.connect(path, code)
         }
         do {
-            return try SocketVmnetRelay(streamFD: fd, logger: logger)
+            return try SocketVmnetRelay(streamFD: fd, hostKeepalive: hostKeepalive, logger: logger)
         } catch {
             close(fd)
             throw error
@@ -100,7 +204,11 @@ public final class SocketVmnetRelay: @unchecked Sendable {
 
     /// Wrap an already-connected stream socket to the daemon. The relay takes
     /// ownership of `streamFD` on success and closes it in ``stop()``.
-    public init(streamFD: Int32, logger: Logger = Logger(label: "havm.socket-vmnet")) throws {
+    public init(
+        streamFD: Int32,
+        hostKeepalive: HostKeepalive? = nil,
+        logger: Logger = Logger(label: "havm.socket-vmnet")
+    ) throws {
         var pair: [Int32] = [0, 0]
         guard socketpair(AF_UNIX, SOCK_DGRAM, 0, &pair) == 0 else {
             throw SocketVmnetError.socketpair(errno)
@@ -130,6 +238,7 @@ public final class SocketVmnetRelay: @unchecked Sendable {
             setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
         }
 
+        self.hostKeepalive = hostKeepalive
         self.streamFD = streamFD
         self.relayFD = pair[0]
         self.guestFileHandle = FileHandle(fileDescriptor: pair[1], closeOnDealloc: true)
@@ -185,19 +294,28 @@ public final class SocketVmnetRelay: @unchecked Sendable {
     /// Block until `fd` is readable. Returns false when the relay is stopping
     /// or the descriptor has failed.
     private func waitReadable(_ fd: Int32) -> Bool {
+        waitReadable(fd, timeoutMilliseconds: -1) == .readable
+    }
+
+    private enum Wait { case readable, timedOut, closed }
+
+    /// Block until `fd` is readable, the timeout passes (-1 waits forever),
+    /// or the relay is stopping or the descriptor has failed.
+    private func waitReadable(_ fd: Int32, timeoutMilliseconds: Int32) -> Wait {
         var fds = [
             pollfd(fd: fd, events: Int16(POLLIN), revents: 0),
             pollfd(fd: wakeRead, events: Int16(POLLIN), revents: 0),
         ]
         while true {
-            let n = poll(&fds, 2, -1)
+            let n = poll(&fds, 2, timeoutMilliseconds)
             if n < 0 {
                 if errno == EINTR { continue }
-                return false
+                return .closed
             }
-            if fds[1].revents != 0 { return false }
-            if fds[0].revents & Int16(POLLIN) != 0 { return true }
-            if fds[0].revents != 0 { return false }  // POLLHUP / POLLERR / POLLNVAL
+            if n == 0 { return .timedOut }
+            if fds[1].revents != 0 { return .closed }
+            if fds[0].revents & Int16(POLLIN) != 0 { return .readable }
+            if fds[0].revents != 0 { return .closed }  // POLLHUP / POLLERR / POLLNVAL
         }
     }
 
@@ -243,20 +361,55 @@ public final class SocketVmnetRelay: @unchecked Sendable {
         let buffer = UnsafeMutableRawPointer.allocate(byteCount: capacity, alignment: 4)
         defer { buffer.deallocate() }
 
-        while waitReadable(relayFD) {
-            let n = read(relayFD, buffer + 4, Self.maxFrameSize)
-            if n < 0 {
-                if errno == EINTR || errno == EAGAIN { continue }
-                break
-            }
-            if n == 0 { continue }
-            buffer.storeBytes(of: UInt32(n).bigEndian, as: UInt32.self)
-            guard writeAll(streamFD, buffer, count: 4 + n) else {
+        // The keepalive is sent from this thread, between frames, because it
+        // is the only writer to the daemon stream: a second writer could land
+        // its bytes inside another frame.
+        var guest: ARPFrame.Station?
+        var nextAnnouncement = Date().addingTimeInterval(hostKeepalive?.interval ?? 0)
+
+        func send(count: Int) -> Bool {
+            buffer.storeBytes(of: UInt32(count).bigEndian, as: UInt32.self)
+            guard writeAll(streamFD, buffer, count: 4 + count) else {
                 if !isStopping {
                     logger.error("socket_vmnet: daemon connection lost while sending (\(String(cString: strerror(errno)))) — guest network is down until havm restarts")
                 }
-                break
+                return false
             }
+            return true
+        }
+
+        pump: while true {
+            var timeout: Int32 = -1
+            if hostKeepalive != nil {
+                timeout = Int32(max(0, min(nextAnnouncement.timeIntervalSinceNow, 3600)) * 1000)
+            }
+            switch waitReadable(relayFD, timeoutMilliseconds: timeout) {
+            case .closed:
+                break pump
+            case .timedOut:
+                break
+            case .readable:
+                let n = read(relayFD, buffer + 4, Self.maxFrameSize)
+                if n < 0 {
+                    if errno == EINTR || errno == EAGAIN { continue }
+                    break pump
+                }
+                if n == 0 { continue }
+                if hostKeepalive != nil,
+                   let station = ARPFrame.station(sending: UnsafeRawBufferPointer(start: buffer + 4, count: n)) {
+                    guest = station
+                }
+                guard send(count: n) else { break pump }
+            }
+
+            guard let keepalive = hostKeepalive, Date() >= nextAnnouncement else { continue }
+            nextAnnouncement = Date().addingTimeInterval(keepalive.interval)
+            // Nothing to announce until the guest has an address, and nobody
+            // to announce it to while the host has none.
+            guard let guest, let host = keepalive.hostIPv4(), host != guest.ip else { continue }
+            let request = ARPFrame.request(from: guest, for: host)
+            request.withUnsafeBytes { (buffer + 4).copyMemory(from: $0.baseAddress!, byteCount: request.count) }
+            guard send(count: request.count) else { break pump }
         }
     }
 
