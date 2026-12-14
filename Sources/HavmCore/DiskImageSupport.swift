@@ -109,13 +109,18 @@ public enum DiskImageError: Error, CustomStringConvertible, Sendable {
 public enum DiskImageSupport {
     /// The guest's read-write disk, attached by URL.
     ///
-    /// Never with the framework's default caching (`automatic`): on Apple
-    /// silicon it lets a Linux guest read blocks that do not match what it
-    /// wrote, a long-known virtio-blk hazard (UTM #4840). On 2026-12-10/11 a
-    /// HAOS guest attached that way had `containerd` die of SIGILL at one
-    /// fixed address every five seconds until the kernel stalled, three times
-    /// in a day; the image on disk was fine after each reboot. Host-cached
-    /// with full synchronisation is the mode UTM settled on for virtio.
+    /// Never with the framework's default caching (`automatic`), which reads
+    /// the image with `F_NOCACHE`. When such a read hits a hole in a sparse
+    /// file, an XNU bug (utmapp/UTM#4840, FB25657122) lets macOS drop that
+    /// 16 KiB page of guest memory under host memory pressure instead of
+    /// compressing or swapping it, so up to 12 KiB of it come back as zeros.
+    /// The image on disk stays intact; the guest's memory does not. Zeros are
+    /// an undefined instruction on arm64, so the symptom is processes dying
+    /// of SIGILL at one fixed address until the guest stalls. havm's image is
+    /// an APFS sparse file, which is exactly the exposed case.
+    ///
+    /// Host-cached avoids `F_NOCACHE`; full synchronisation keeps the flush
+    /// durability of the default.
     public static func writableAttachment(for url: URL) throws -> VZDiskImageStorageDeviceAttachment {
         try VZDiskImageStorageDeviceAttachment(
             url: url, readOnly: false, cachingMode: .cached, synchronizationMode: .full

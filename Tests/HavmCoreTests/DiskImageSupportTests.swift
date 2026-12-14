@@ -4,9 +4,9 @@ import Testing
 
 @Suite struct DiskImageSupportTests {
 
-    /// The framework's default (`automatic`) lets a Linux guest read stale
-    /// blocks from a raw image: executables turn up with a corrupt page and
-    /// die of SIGILL until the next boot. The guest's disk is always cached.
+    /// The framework's default (`automatic`) can zero pages of guest memory
+    /// on a sparse image: processes die of SIGILL until the next boot. The
+    /// guest's disk is always attached host-cached.
     @Test func guestDiskIsAttachedCachedAndFullySynced() throws {
         try withTempRoot { root in
             let image = root.appendingPathComponent("disk.img")
