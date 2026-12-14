@@ -1,6 +1,40 @@
 import Foundation
+import Logging
 import Testing
 @testable import HavmCore
+
+/// Log lines a test can wait for; filled from the relay's pump threads.
+final class CapturedLogs: @unchecked Sendable {
+    struct Line { var level: Logger.Level; var message: String }
+    private let lock = NSLock()
+    private var lines: [Line] = []
+
+    func append(_ line: Line) { lock.lock(); lines.append(line); lock.unlock() }
+
+    /// True once `condition` holds for the lines so far, false after two seconds.
+    func wait(_ condition: ([Line]) -> Bool) -> Bool {
+        let deadline = Date().addingTimeInterval(2)
+        while Date() < deadline {
+            lock.lock(); let snapshot = lines; lock.unlock()
+            if condition(snapshot) { return true }
+            usleep(10_000)
+        }
+        return false
+    }
+}
+
+struct CapturingLogHandler: LogHandler {
+    let sink: CapturedLogs
+    var metadata: Logger.Metadata = [:]
+    var logLevel: Logger.Level = .trace
+    subscript(metadataKey key: String) -> Logger.Metadata.Value? {
+        get { metadata[key] }
+        set { metadata[key] = newValue }
+    }
+    func log(event: LogEvent) {
+        sink.append(.init(level: event.level, message: event.message.description))
+    }
+}
 
 /// The relay sits between two socket types that cannot talk to each other
 /// directly: Virtualization.framework wants a datagram socket carrying one
@@ -282,6 +316,111 @@ import Testing
         ipv6[12] = 0x86; ipv6[13] = 0xdd
         #expect(station(ipv6) == nil)
         #expect(station([UInt8](repeating: 0, count: 10)) == nil)
+    }
+
+    /// The ARP reply the host sends back when a keepalive reached it.
+    private func hostReply(from sender: [UInt8] = [192, 0, 2, 1], to target: [UInt8]? = nil) -> [UInt8] {
+        let hostMAC: [UInt8] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x02]
+        var frame = ARPFrame.request(from: .init(mac: hostMAC, ip: sender), for: target ?? guestIP)
+        frame.replaceSubrange(0..<6, with: guestMAC)
+        frame[21] = 2                                          // operation: reply
+        frame.replaceSubrange(32..<38, with: guestMAC)
+        return frame
+    }
+
+    @Test("An ARP reply names its sender and target; requests and other frames are not replies")
+    func replyParsing() {
+        func reply(_ frame: [UInt8]) -> ARPFrame.Reply? {
+            frame.withUnsafeBytes { ARPFrame.reply(in: $0) }
+        }
+        let parsed = reply(hostReply())
+        #expect(parsed?.senderIP == hostIP)
+        #expect(parsed?.targetIP == guestIP)
+        #expect(reply(guestAnnouncement()) == nil)
+        #expect(reply([UInt8](repeating: 0, count: 20)) == nil)
+    }
+
+    @Test("The watch reports a host that stops answering once, and its return once, with the gap")
+    func watchReportsTransitionsOnly() {
+        var watch = KeepaliveWatch(missThreshold: 2)
+        let t0 = Date(timeIntervalSince1970: 1_000)
+        func at(_ s: TimeInterval) -> Date { t0.addingTimeInterval(s) }
+
+        // A healthy start: the first answer is reported once as the baseline.
+        #expect(watch.probeSent(host: hostIP, guest: guestIP, at: at(0)) == nil)
+        #expect(watch.replySeen(senderIP: hostIP, targetIP: guestIP, at: at(0.01))?.level == .info)
+        #expect(watch.probeSent(host: hostIP, guest: guestIP, at: at(15)) == nil)
+        #expect(watch.replySeen(senderIP: hostIP, targetIP: guestIP, at: at(15.01)) == nil)
+
+        // One unanswered probe is tolerated; the second in a row is reported, and only once.
+        #expect(watch.probeSent(host: hostIP, guest: guestIP, at: at(30)) == nil)
+        #expect(watch.probeSent(host: hostIP, guest: guestIP, at: at(45)) == nil)
+        let down = watch.probeSent(host: hostIP, guest: guestIP, at: at(60))
+        #expect(down?.level == .warning)
+        #expect(down?.message.contains("192.0.2.1") == true)
+        #expect(watch.probeSent(host: hostIP, guest: guestIP, at: at(75)) == nil)
+
+        // A reply from someone else, or to someone else, does not count.
+        #expect(watch.replySeen(senderIP: [192, 0, 2, 99], targetIP: guestIP, at: at(76)) == nil)
+        #expect(watch.replySeen(senderIP: hostIP, targetIP: [192, 0, 2, 99], at: at(76)) == nil)
+
+        let back = watch.replySeen(senderIP: hostIP, targetIP: guestIP, at: at(75.01))
+        #expect(back?.level == .notice)
+        // Probes at 30, 45 and 60 went unanswered; the gap runs from 30 to the reply.
+        #expect(back?.message.contains("3 unanswered") == true)
+        #expect(back?.message.contains("45 s") == true)
+    }
+
+    @Test("A host that never answers is reported once, not as a stream of warnings")
+    func watchHostThatNeverAnswers() {
+        var watch = KeepaliveWatch(missThreshold: 2)
+        var reports: [KeepaliveWatch.Report] = []
+        for i in 0..<10 {
+            if let r = watch.probeSent(host: hostIP, guest: guestIP, at: Date(timeIntervalSince1970: Double(i) * 15)) {
+                reports.append(r)
+            }
+        }
+        #expect(reports.count == 1)
+        #expect(reports.first?.message.contains("never") == true)
+    }
+
+    @Test("Why no keepalive goes out is reported when the reason changes, not every interval")
+    func watchReportsSkipReasonChanges() {
+        var watch = KeepaliveWatch(missThreshold: 2)
+        #expect(watch.skipped(.noGuestAddress) == nil)          // normal while the guest boots
+        #expect(watch.skipped(.noHostAddress)?.level == .warning)
+        #expect(watch.skipped(.noHostAddress) == nil)
+        #expect(watch.probeSent(host: hostIP, guest: guestIP, at: Date())?.level == .notice)
+        #expect(watch.skipped(.noHostAddress)?.level == .warning)
+    }
+
+    @Test("The relay logs a host that stops answering its keepalive, and its return")
+    func relayLogsKeepaliveAnswers() throws {
+        let pair = try streamPair()
+        defer { close(pair.daemon) }
+        let host = hostIP
+        let sink = CapturedLogs()
+        let relay = try SocketVmnetRelay(
+            streamFD: pair.relay,
+            hostKeepalive: .init(interval: 0.05) { host },
+            logger: Logger(label: "test") { _ in CapturingLogHandler(sink: sink) }
+        )
+        relay.start()
+        defer { relay.stop() }
+        setReadTimeout(pair.daemon)
+
+        let announcement = guestAnnouncement()
+        let guest = relay.guestFileHandle.fileDescriptor
+        _ = announcement.withUnsafeBytes { write(guest, $0.baseAddress, announcement.count) }
+        #expect(readFrame(pair.daemon) == announcement)
+        // Leave three keepalives unanswered.
+        for _ in 0..<3 { _ = readFrame(pair.daemon) }
+        #expect(sink.wait { $0.contains { $0.level == .warning && $0.message.contains("never answered") } })
+
+        let reply = hostReply()
+        let prefixed = header(reply.count) + reply
+        _ = prefixed.withUnsafeBytes { write(pair.daemon, $0.baseAddress, prefixed.count) }
+        #expect(sink.wait { $0.contains { $0.message.contains("answering") } })
     }
 
     @Test("The keepalive frame is a well-formed broadcast ARP request")

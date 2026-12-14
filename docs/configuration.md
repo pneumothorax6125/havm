@@ -164,6 +164,12 @@ from the Mac it runs on — while the rest of the LAN still reaches it. With
 `interface` set, havm sends an ARP request for that interface's address on the
 guest's behalf every 15 seconds, which keeps the Mac's entry alive.
 
+havm watches for the Mac's reply to each of these requests and logs only
+changes: the first reply, two or more unanswered in a row, the replies coming
+back (with how long the gap lasted), and the Mac having no address on the
+interface. If the Mac loses the guest while replies keep coming, the
+keepalive is doing its job and the cause lies elsewhere.
+
 havm must be able to connect to the socket (see socket_vmnet's
 `--socket-group`). The daemon has to be running before `havm run` starts; if
 it exits while the VM runs, the guest loses its network until havm restarts.

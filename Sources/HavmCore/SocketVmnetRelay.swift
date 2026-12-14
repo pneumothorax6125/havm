@@ -86,6 +86,110 @@ enum ARPFrame {
     }
 }
 
+extension ARPFrame {
+    struct Reply: Equatable {
+        var senderIP: [UInt8]
+        var targetIP: [UInt8]
+    }
+
+    /// The addresses of an Ethernet/IPv4 ARP reply, or nil for anything else.
+    static func reply(in frame: UnsafeRawBufferPointer) -> Reply? {
+        guard frame.count >= 42,
+              frame[12] == 0x08, frame[13] == 0x06,
+              frame[14] == 0, frame[15] == 1, frame[16] == 0x08, frame[17] == 0,
+              frame[18] == 6, frame[19] == 4,
+              frame[20] == 0, frame[21] == 2 else { return nil }
+        return Reply(senderIP: Array(frame[28..<32]), targetIP: Array(frame[38..<42]))
+    }
+}
+
+/// Whether the host answers the relay's ARP keepalive, told as changes only.
+///
+/// A keepalive that the host answers has refreshed its ARP entry for the guest.
+/// When the Mac loses its LAN path to the guest anyway, this says which side
+/// failed: keepalives going unanswered (the host never heard them, or its
+/// reply did not come back through vmnet), or none being sent at all (the
+/// guest has no address yet, the host has none on the bridged interface).
+/// A healthy relay logs one line, the first answer, and then nothing.
+struct KeepaliveWatch {
+    struct Report: Equatable {
+        var level: Logger.Level
+        var message: String
+    }
+    enum Skip: Equatable { case noGuestAddress, noHostAddress }
+
+    private let missThreshold: Int
+    private var pending: (host: [UInt8], guest: [UInt8], sentAt: Date)?
+    private var misses = 0
+    private var firstMissAt: Date?
+    private var reportedDown = false
+    private var everAnswered = false
+    private var lastSkip: Skip?
+
+    /// `missThreshold` unanswered keepalives in a row count as the host not
+    /// answering; fewer are Wi-Fi noise.
+    init(missThreshold: Int = 2) {
+        self.missThreshold = max(1, missThreshold)
+    }
+
+    mutating func probeSent(host: [UInt8], guest: [UInt8], at now: Date) -> Report? {
+        var report: Report?
+        if lastSkip == .noHostAddress {
+            report = Report(level: .notice, message: "socket_vmnet: host has address \(Self.dotted(host)) on the bridged interface again; ARP keepalive resumed")
+        }
+        lastSkip = nil
+
+        if let previous = pending {
+            misses += 1
+            if misses == 1 { firstMissAt = previous.sentAt }
+            if misses >= missThreshold, !reportedDown {
+                reportedDown = true
+                let who = Self.dotted(previous.host)
+                report = everAnswered
+                    ? Report(level: .warning, message: "socket_vmnet: host \(who) stopped answering the ARP keepalive (\(misses) unanswered in a row) — this Mac may lose its LAN path to the guest")
+                    : Report(level: .warning, message: "socket_vmnet: host \(who) has never answered the ARP keepalive (\(misses) unanswered) — cannot confirm the Mac's ARP entry for the guest is being refreshed")
+            }
+        }
+        pending = (host, guest, now)
+        return report
+    }
+
+    mutating func replySeen(senderIP: [UInt8], targetIP: [UInt8], at now: Date) -> Report? {
+        guard let probe = pending, senderIP == probe.host, targetIP == probe.guest else { return nil }
+        pending = nil
+        defer {
+            misses = 0
+            firstMissAt = nil
+            reportedDown = false
+            everAnswered = true
+        }
+        let who = Self.dotted(senderIP)
+        if reportedDown {
+            let gap = now.timeIntervalSince(firstMissAt ?? probe.sentAt)
+            return Report(level: .notice, message: "socket_vmnet: host \(who) answering the ARP keepalive again after \(misses) unanswered (\(String(format: "%.0f", gap)) s)")
+        }
+        if !everAnswered {
+            return Report(level: .info, message: "socket_vmnet: host \(who) answers the ARP keepalive for guest \(Self.dotted(targetIP))")
+        }
+        return nil
+    }
+
+    mutating func skipped(_ reason: Skip) -> Report? {
+        guard reason != lastSkip else { return nil }
+        lastSkip = reason
+        switch reason {
+        case .noGuestAddress:
+            return nil   // normal while the guest boots
+        case .noHostAddress:
+            return Report(level: .warning, message: "socket_vmnet: host has no IPv4 address on the bridged interface; ARP keepalive paused")
+        }
+    }
+
+    static func dotted(_ ip: [UInt8]) -> String {
+        ip.map(String.init).joined(separator: ".")
+    }
+}
+
 /// Addresses of the host's own network interfaces.
 public enum HostInterface {
     /// The first IPv4 address assigned to `name` (e.g. `en0`), as four bytes.
@@ -156,6 +260,9 @@ public final class SocketVmnetRelay: @unchecked Sendable {
     }
 
     private let hostKeepalive: HostKeepalive?
+    /// Written by both pumps: probes from one, the host's replies from the other.
+    private var keepaliveWatch = KeepaliveWatch()
+    private let watchLock = NSLock()
     private let streamFD: Int32
     private let relayFD: Int32
     private let wakeRead: Int32
@@ -406,7 +513,11 @@ public final class SocketVmnetRelay: @unchecked Sendable {
             nextAnnouncement = Date().addingTimeInterval(keepalive.interval)
             // Nothing to announce until the guest has an address, and nobody
             // to announce it to while the host has none.
-            guard let guest, let host = keepalive.hostIPv4(), host != guest.ip else { continue }
+            guard let guest else { watch { $0.skipped(.noGuestAddress) }; continue }
+            guard let host = keepalive.hostIPv4() else { watch { $0.skipped(.noHostAddress) }; continue }
+            guard host != guest.ip else { continue }
+            let now = Date()
+            watch { $0.probeSent(host: host, guest: guest.ip, at: now) }
             let request = ARPFrame.request(from: guest, for: host)
             request.withUnsafeBytes { (buffer + 4).copyMemory(from: $0.baseAddress!, byteCount: request.count) }
             guard send(count: request.count) else { break pump }
@@ -432,10 +543,23 @@ public final class SocketVmnetRelay: @unchecked Sendable {
             }
             guard readExactly(streamFD, into: buffer, count: length) else { break }
             if length == 0 { continue }
+            if hostKeepalive != nil,
+               let reply = ARPFrame.reply(in: UnsafeRawBufferPointer(start: buffer, count: length)) {
+                let now = Date()
+                watch { $0.replySeen(senderIP: reply.senderIP, targetIP: reply.targetIP, at: now) }
+            }
             deliverToGuest(buffer, count: length)
         }
         // Tell the daemon we are gone, and unblock the other pump's write.
         shutdown(streamFD, SHUT_RDWR)
+    }
+
+    /// Update the keepalive watch and log what it reports, outside the lock.
+    private func watch(_ update: (inout KeepaliveWatch) -> KeepaliveWatch.Report?) {
+        watchLock.lock()
+        let report = update(&keepaliveWatch)
+        watchLock.unlock()
+        if let report { logger.log(level: report.level, "\(report.message)") }
     }
 
     /// Hand one frame to the guest. Ethernet is allowed to lose frames, so a
